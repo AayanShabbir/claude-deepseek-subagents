@@ -8,6 +8,18 @@ Per call it:
 3. checks the matching Savant persona frame resolved;
 4. returns the report through the deny reason (the UI shows it as a "hook error" starting with `DONE`).
 
+## Simplest setup: terminal, no hook needed
+Point Claude Code at the router and force subagents to Haiku. Subagents stay native and run on DeepSeek:
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:3457
+export CLAUDE_CODE_SUBAGENT_MODEL=haiku
+export CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1
+exec claude "$@"
+```
+
+The hook steps aside in such a session. It exists for the desktop app, which ignores the router.
+
 ## Needs (not included here)
 - A local router on `127.0.0.1:3457` that sends any "haiku" model to DeepSeek (OpenCode Go).
 - The `savant-native` plugin, for the brief gate and persona frames.

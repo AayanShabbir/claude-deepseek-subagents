@@ -207,6 +207,12 @@ def run(event):
 def main():
     if os.environ.get("DS_WORKER"):
         return
+    # claude-mix: the session already goes through the router and forces subagents to haiku,
+    # so native subagents reach DeepSeek on their own.
+    if (os.environ.get("ANTHROPIC_BASE_URL") == ROUTER
+            and os.environ.get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE") == "1"
+            and "haiku" in os.environ.get("CLAUDE_CODE_SUBAGENT_MODEL", "")):
+        return
     try:
         run(json.load(sys.stdin))
     except subprocess.TimeoutExpired:

@@ -21,4 +21,8 @@ assert "fork" in call("Agent", {"subagent_type": "fork", "prompt": "x"})["permis
 assert "Workflow" in call("Workflow", {})["permissionDecisionReason"]
 assert "crashed" in call("Agent", {"subagent_type": "general-purpose"})["permissionDecisionReason"]
 assert call("Agent", {"prompt": "x"}, DS_WORKER="1") is None
+routed = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:3457", "CLAUDE_CODE_SUBAGENT_MODEL": "haiku",
+          "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"}
+assert call("Agent", {"prompt": "x"}, **routed) is None
+assert call("Agent", {"prompt": "x"}, **{**routed, "ANTHROPIC_BASE_URL": "https://api.anthropic.com"}) is not None
 print("PASS")
