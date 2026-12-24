@@ -23,7 +23,9 @@ Copy `ds_hook.py` to `~/.claude/hooks/` and add to `~/.claude/settings.json`:
 Check: `python3 test_ds_hook.py`
 
 ## Limits
-- No sandbox. Workers can edit files and run the listed commands, and can write to Savant knowledge.
+- Workers run shell commands in an OS sandbox: writes only in the project and sibling workspace repos, network only to Savant.
+- Sandboxed builds cannot download or unpack dependencies. Run `cargo fetch` (or the equivalent) outside first.
+- Workers can read most files and can write to Savant knowledge.
 - No background mode, follow-up messages, `fork`, `Workflow` or worktree isolation.
 - Skills that run in their own subagent are not routed.
 - Prompts and file contents go to OpenCode.

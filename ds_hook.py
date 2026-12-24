@@ -18,22 +18,26 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 
 HOME = os.path.expanduser("~")
 ROUTER = os.environ.get("DS_ROUTER", "http://127.0.0.1:3457")
 HAIKU = "claude-haiku-5-5"  # the router turns any "haiku" model into DeepSeek
 SAVANT_SCRIPTS = f"{HOME}/.claude/savant-marketplace/plugins/savant-native/scripts"
 PLUGIN_CACHE = f"{HOME}/.claude/plugins/cache/savant-local/savant-native"
-# What a worker may do without a prompt, on top of file reads and edits.
+# Shell commands need no list: they run inside an OS sandbox. These are the non-shell tools.
 ALLOWED = os.environ.get("DS_ALLOWED_TOOLS", ",".join(
-    [f"Bash({c} *)" for c in ("python3", "pytest", "npm test", "cargo test", "git diff",
-                              "git status", "rg", "ls", "echo",
-                              f"/usr/bin/python3 {SAVANT_SCRIPTS}/bridge.py",
-                              f"/usr/bin/python3 {PLUGIN_CACHE}/*/scripts/bridge.py")]
-    + ["Skill"]
+    ["Skill"]
     + [f"mcp__savant__{t}" for t in ("search", "research", "structure_search",
                                      "get_current_workspace", "store", "commit_nodes")]
-    + ["mcp__mcphub__context7-resolve-library-id", "mcp__mcphub__context7-query-docs"]))
+    + [f"mcp__mcphub__mcpls-{t}" for t in ("get_diagnostics", "get_definition", "get_references",
+                                           "get_hover", "get_document_symbols", "get_tool_support",
+                                           "get_incoming_calls", "workspace_symbol_search")]
+    + ["mcp__mcphub__codegraph-codegraph_explore",
+       "mcp__mcphub__context7-resolve-library-id", "mcp__mcphub__context7-query-docs"]))
+# Guards for uncommitted work. They match command prefixes, so they are not airtight.
+DENY = [f"Bash(git {c} *)" for c in ("reset", "clean", "checkout", "restore", "stash", "push")]
+SECRETS = ["~/.ssh", "~/.aws", "~/.hermes/.env", "~/.hermes/auth.json", "~/.claude/settings-oc.json"]
 TIMEOUT = 1700  # keep below the hook's own timeout (1800), or the native call runs
 MAX_CHARS = 8000
 ALIASES = {  # wrappers that only forward to DeepSeek, and types missing from headless mode
@@ -73,6 +77,52 @@ def check_brief(kind, prompt):
              f"Read-only work: add the line 'MODE: read-only' and keep {', '.join(guard.LITE)}.")
 
 
+def savant_host():
+    """Host of the Savant server, the one address a sandboxed command may reach."""
+    with open(f"{HOME}/.claude.json") as f:
+        return urllib.parse.urlparse(json.load(f)["mcpServers"]["savant"]["url"]).hostname
+
+
+def sibling_repos(cwd):
+    """Other git repos in the same Savant workspace as cwd (for VetaOS: orb, engine, ...)."""
+    sys.path.insert(0, SAVANT_SCRIPTS)
+    sys.dont_write_bytecode = True
+    import bridge
+    from pathlib import Path
+
+    workspace = bridge.match_workspace(cwd)
+    if not workspace:
+        return []
+    mine = bridge._git_common_dir(Path(cwd))
+    return sorted(root for root, ws in bridge.WORKSPACE_MAP.items()
+                  if ws == workspace
+                  and root.startswith((f"{HOME}/dev/", f"{HOME}/code/"))
+                  and os.path.exists(f"{root}/.git")
+                  and bridge._git_common_dir(Path(root)) != mine)
+
+
+def worker_settings(mode):
+    return {
+        "env": {
+            "ANTHROPIC_BASE_URL": ROUTER,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": HAIKU,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": HAIKU,
+            "CLAUDE_CODE_SUBAGENT_MODEL": HAIKU,
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+        },
+        "sandbox": {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "autoAllowBashIfSandboxed": mode != "plan",
+            "allowUnsandboxedCommands": False,
+            "network": {"allowedDomains": [savant_host()]},
+            "credentials": {"files": [{"path": p, "mode": "deny"} for p in SECRETS]},
+        },
+        "permissions": {"deny": DENY + [f"Read({p}/**)" if p in ("~/.ssh", "~/.aws")
+                                        else f"Read({p})" for p in SECRETS]},
+    }
+
+
 def resolved_persona(session_id):
     """The first Savant persona frame the worker received, as (role, hash), or None."""
     for path in glob.glob(f"{HOME}/.claude/projects/*/{session_id}.jsonl"):
@@ -98,30 +148,27 @@ def run(event):
     allowed = ALLOWED + (",WebFetch" if asked == "web-fetch" else "")
 
     mode = "plan" if event.get("permission_mode") == "plan" else "acceptEdits"
-    settings = {"env": {
-        "ANTHROPIC_BASE_URL": ROUTER,
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": HAIKU,
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": HAIKU,
-        "CLAUDE_CODE_SUBAGENT_MODEL": HAIKU,
-        "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
-    }}
     note = ("You are a subagent. Your final message is the report returned to the caller. "
+            "Shell commands run in a sandbox: writes only inside the project folders, "
+            "network only to Savant. "
             "A router serves you with deepseek-v4.1-flash, whatever model name the harness shows: "
             "where a reply header asks for model and provider, write "
             "'Model: deepseek-v4.1-flash | Provider: opencode-go'.")
     # Clean environment: inherited desktop variables would send the worker past the router.
     env = {k: os.environ[k] for k in ("HOME", "USER", "LANG", "TMPDIR") if k in os.environ}
     env.update(
-        PATH=f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        PATH=f"{HOME}/.local/bin:{HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
         TERM="xterm",
         DS_WORKER="1",  # stops this hook recursing inside the worker
         ANTHROPIC_AUTH_TOKEN="router-strips-this",
     )
-    cmd = ["claude", "-p", "--model", HAIKU, "--agent", kind, "--permission-mode", mode,
+    cwd = event.get("cwd") or HOME
+    extra = [x for repo in sibling_repos(cwd) for x in ("--add-dir", repo)]
+    cmd = ["claude", "-p", *extra, "--model", HAIKU, "--agent", kind, "--permission-mode", mode,
            "--allowedTools", allowed, "--append-system-prompt", note,
-           "--output-format", "json", "--settings", json.dumps(settings)]
+           "--output-format", "json", "--settings", json.dumps(worker_settings(mode))]
     started = time.time()
-    proc = subprocess.run(cmd, input=args["prompt"], cwd=event.get("cwd") or HOME, env=env,
+    proc = subprocess.run(cmd, input=args["prompt"], cwd=cwd, env=env,
                           capture_output=True, text=True, timeout=TIMEOUT)
     try:
         out = json.loads(proc.stdout)
